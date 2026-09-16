@@ -68,7 +68,7 @@ Returns user data
 
 GET `/users/{username}/{key}`
 - headers: Authorization: Bearer <token>
-- Reflects a specific user key exposed through `/users/{name}`.
+- Reflects a specific user key exposed through `/users/{username}`.
 - RL: 30 req/minute
 - returns: 
   - `{value: ...}` if key exists
@@ -76,6 +76,7 @@ GET `/users/{username}/{key}`
 
 GET `/users/{username}`
 Returns public user data
+- headers: Authorization: Bearer <token>
 - RL: 30 req/minute
 - response: 
 `{
@@ -105,7 +106,7 @@ Invite an authorized user to start a connection.
   - 429 rate limited
 
 DELETE `/connections/{connection_id}`
-Revoke any connection
+Revoke any connection I am in.
 - headers: Authorization: Bearer <token>
 - RL: 50 req/hour
 - response:
@@ -136,7 +137,7 @@ GET `/events`
 keep alive SSE connection for server-sent events
 - headers: 
   - Authorization: Bearer <token>
-  - Last-Event-ID: <id>
+  - Last-Event-ID: <id> [future use]
 - RL: 
   - 50 connection events/minute
   - 100 signal events/minute
@@ -186,7 +187,7 @@ Authorizes a user.
   - 429 rate limited
 
 DELETE `/authorize/{username}`
-Removes a user from the authorized list.
+> Removes a user from the authorized list.
 - headers: Authorization: Bearer <token>
 - RL: 25 req/minute
 - response:
@@ -216,23 +217,20 @@ Unblocks a user.
   - 404 user is not blocked
   - 429 rate limited
 
-POST `/notifications/register`
-
-
 # USER_DATA
 username [read_only]: {
   profile: {
-    display_name,
-    avatar,
-    banner,
-    accent
+    display_name, [writable]
+    avatar, [writable]
+    banner, [writable]
+    accent [writable]
   }, 
   presence: {
-    status: "ONLINE" | "OFFLINE" | "AWAY", 
-    text: "" | null
+    status: "ONLINE" | "OFFLINE" | "AWAY",  [writable]
+    text: "" | null [writable]
   },
   created_at, [read_only]
-  public_key: "...",
+  public_key: "...", [writable]
   password_hash, [read_only]
   user_lists: {
     authorized, [read_only]
@@ -250,6 +248,7 @@ username [read_only]: {
     }
   }
 }
+> Read only fields are written by the system via specific APIs. For example `/block` writes to `user_lists/blocked`.
 
 # limits & requirements
 - total user object space: 6,144 bytes [everything stored in user]
