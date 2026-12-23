@@ -10,7 +10,6 @@ import (
 
 	"example.com/go-api/internal/auth"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -36,7 +35,8 @@ type keyRequest struct {
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
-	if !s.limits.Allow("login:"+clientIP(r), 100, time.Hour) {
+	ip := clientIP(r)
+	if !s.limits.Allow("ip:"+ip, "login:"+ip, 100, time.Hour) {
 		writeError(w, http.StatusTooManyRequests, "rate limited")
 		return
 	}
@@ -46,17 +46,54 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.Username = strings.TrimSpace(req.Username)
+	if req.Username == "" || req.Password == "" {
+		writeError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+
 	var id uuid.UUID
 	var passwordHash string
+	var banned bool
 
 	err := s.db.QueryRow(r.Context(), `
-		SELECT id, password_hash
+		SELECT id, password_hash, banned_at IS NOT NULL
 		FROM users
-		WHERE username = $1
-	`, strings.TrimSpace(req.Username)).Scan(&id, &passwordHash)
+		WHERE lower(username) = lower($1)
+	`, req.Username).Scan(&id, &passwordHash, &banned)
 
-	if err != nil || !auth.CheckPassword(passwordHash, req.Password) {
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			writeError(w, http.StatusUnauthorized, "invalid credentials")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	if !auth.CheckPassword(passwordHash, req.Password) {
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+
+	if banned {
+		writeError(w, http.StatusForbidden, "account banned")
+		return
+	}
+
+	var active, activeFromIP int
+	err = s.db.QueryRow(r.Context(), `
+		SELECT
+			(SELECT count(*) FROM sessions WHERE user_id = $1 AND expires_at > now()),
+			(SELECT count(*) FROM sessions WHERE user_id = $1 AND expires_at > now() AND ip = $2)
+	`, id, ip).Scan(&active, &activeFromIP)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	if active >= 10 || activeFromIP >= 4 {
+		writeError(w, http.StatusConflict, "too many active sessions")
 		return
 	}
 
@@ -69,9 +106,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	expiry := time.Now().UTC().Add(s.sessionTTL)
 
 	_, err = s.db.Exec(r.Context(), `
-		INSERT INTO sessions (id, user_id, token_hash, expires_at)
-		VALUES ($1, $2, $3, $4)
-	`, uuid.New(), id, tokenHash, expiry)
+		INSERT INTO sessions (id, user_id, token_hash, expires_at, ip, user_agent)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, uuid.New(), id, tokenHash, expiry, ip, r.UserAgent())
 
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal server error")
@@ -112,21 +149,35 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req.Email = strings.TrimSpace(req.Email)
+	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
 	req.Username = strings.TrimSpace(req.Username)
 
-	if req.Email == "" || req.Username == "" || len(req.Password) < 8 || len(req.Username) > 64 || len(req.Email) > 320 {
+	if !validUsername(req.Username) || !validEmail(req.Email) || !validPassword(req.Password) {
 		writeError(w, http.StatusBadRequest, "invalid registration data")
 		return
 	}
 
-	if !s.limits.Allow("register:ip:"+ip, 3, 24*time.Hour) {
+	if !s.limits.Allow("ip:"+ip, "register:ip:"+ip, 3, 24*time.Hour) {
 		writeError(w, http.StatusTooManyRequests, "rate limited")
 		return
 	}
 
-	if !s.limits.Allow("register:email:"+strings.ToLower(req.Email), 3, 24*time.Hour) {
+	if !s.limits.Allow("email:"+req.Email, "register:email:"+req.Email, 3, 24*time.Hour) {
 		writeError(w, http.StatusTooManyRequests, "rate limited")
+		return
+	}
+
+	var registrationBanned bool
+	if err := s.db.QueryRow(r.Context(), `
+		SELECT
+			EXISTS (SELECT 1 FROM banned_usernames WHERE lower(username) = lower($1))
+			OR EXISTS (SELECT 1 FROM banned_emails WHERE lower(email) = $2)
+	`, req.Username, req.Email).Scan(&registrationBanned); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	if registrationBanned {
+		writeError(w, http.StatusForbidden, "registration not allowed")
 		return
 	}
 
@@ -136,20 +187,39 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = s.db.Exec(r.Context(), `
-		INSERT INTO users (id, username, email, password_hash)
-		VALUES ($1, $2, $3, $4)
-	`, uuid.New(), req.Username, req.Email, string(passwordHash))
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	newID := uuid.New()
+	_, err = tx.Exec(r.Context(), `
+		INSERT INTO users (id, username, email, password_hash, register_ip)
+		VALUES ($1, $2, $3, $4, $5)
+	`, newID, req.Username, req.Email, string(passwordHash), ip)
 
 	if err != nil {
-		if isUniqueViolation(err, "users_username_key") {
+		if isUniqueViolation(err, "users_username_lower_idx") {
 			writeError(w, http.StatusConflict, "username unavailable")
 			return
 		}
-		if isUniqueViolation(err, "users_email_key") {
+		if isUniqueViolation(err, "users_email_lower_idx") {
 			writeError(w, http.StatusConflict, "email unavailable")
 			return
 		}
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	if err := initUserData(r.Context(), tx, newID, req.Username); err != nil {
+		log.Printf("init user data error: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	if err := tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
@@ -158,7 +228,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteMe(w http.ResponseWriter, r *http.Request) {
-	if !s.limits.Allow("delete-me:"+userID(r).String(), 1, time.Hour) {
+	if !s.limits.Allow("user:"+userID(r).String(), "delete-me:"+userID(r).String(), 1, time.Hour) {
 		writeError(w, http.StatusTooManyRequests, "rate limited")
 		return
 	}
@@ -178,11 +248,43 @@ func (s *Server) deleteMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	type peerConnection struct {
+		id   uuid.UUID
+		peer uuid.UUID
+	}
+
+	rows, err := s.db.Query(r.Context(), `
+		SELECT id, CASE WHEN requester_id = $1 THEN target_id ELSE requester_id END
+		FROM connections
+		WHERE requester_id = $1 OR target_id = $1
+	`, userID(r))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	var peers []peerConnection
+	for rows.Next() {
+		var pc peerConnection
+		if err := rows.Scan(&pc.id, &pc.peer); err != nil {
+			rows.Close()
+			writeAPIError(w, err)
+			return
+		}
+		peers = append(peers, pc)
+	}
+	rows.Close()
+
 	_, err = s.db.Exec(r.Context(), `DELETE FROM users WHERE id = $1`, userID(r))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+
+	for _, pc := range peers {
+		s.hub.publish(pc.peer, "disconnected", map[string]any{"connection_id": pc.id})
+	}
+	s.hub.closeUser(userID(r))
 
 	w.WriteHeader(http.StatusOK)
 }
@@ -207,48 +309,60 @@ func (s *Server) getMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	keys, err := s.loadKeys(r.Context(), id)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+
+	authorized, err := s.getUserList(r.Context(), id, "user_lists/authorized")
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	blocked, err := s.getUserList(r.Context(), id, "user_lists/blocked")
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+
+	var publicKeyValue any
+	if raw, ok := keys["public_key"]; ok {
+		var key string
+		if json.Unmarshal(raw, &key) == nil {
+			publicKeyValue = key
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":         id,
-		"username":   username,
-		"email":      email,
+		"id":       id,
+		"username": username,
+		"email":    email,
+		"profile": map[string]any{
+			"display_name": displayNameFromKeys(keys, username),
+			"avatar":       keys["profile/avatar"],
+			"banner":       keys["profile/banner"],
+			"accent":       keys["profile/accent"],
+		},
+		"presence":   parsePresence(keys["presence"]),
+		"public_key": publicKeyValue,
+		"user_lists": map[string]any{
+			"authorized": authorized,
+			"blocked":    blocked,
+		},
 		"created_at": createdAt,
 	})
 }
 
 func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
-	if !s.limits.Allow("list-keys:"+userID(r).String(), 100, time.Hour) {
+	if !s.limits.Allow("user:"+userID(r).String(), "list-keys:"+userID(r).String(), 100, time.Hour) {
 		writeError(w, http.StatusTooManyRequests, "rate limited")
 		return
 	}
 
-	rows, err := s.db.Query(r.Context(), `
-		SELECT key_path, value
-		FROM user_keys
-		WHERE user_id = $1
-		ORDER BY key_path
-	`, userID(r))
-
+	keys, err := s.loadKeys(r.Context(), userID(r))
 	if err != nil {
-		log.Printf("list keys query error: %v", err)
-		writeError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-	defer rows.Close()
-
-	keys := make(map[string]json.RawMessage)
-	for rows.Next() {
-		var path string
-		var value json.RawMessage
-		if err := rows.Scan(&path, &value); err != nil {
-			log.Printf("list keys scan error: %v", err)
-			writeError(w, http.StatusInternalServerError, "internal server error")
-			return
-		}
-		keys[path] = value
-	}
-
-	if err := rows.Err(); err != nil {
-		log.Printf("list keys iteration error: %v", err)
+		log.Printf("list keys error: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
@@ -257,14 +371,18 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) putKey(w http.ResponseWriter, r *http.Request) {
-	if !s.limits.Allow("put-key:"+userID(r).String(), 25, time.Minute) {
+	if !s.limits.Allow("user:"+userID(r).String(), "put-key:"+userID(r).String(), 25, time.Minute) {
 		writeError(w, http.StatusTooManyRequests, "rate limited")
 		return
 	}
 
-	path := chi.URLParam(r, "key_path")
+	path := keyPathParam(r)
 	if !validKeyPath(path) {
 		writeError(w, http.StatusBadRequest, "invalid key path")
+		return
+	}
+	if readOnlyKey(path) {
+		writeError(w, http.StatusForbidden, "key is read-only")
 		return
 	}
 
@@ -273,8 +391,46 @@ func (s *Server) putKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(req.Value) == 0 || !json.Valid(req.Value) {
+	if len(req.Value) == 0 || len(req.Value) > maxKeyValueBytes || !json.Valid(req.Value) {
 		writeError(w, http.StatusBadRequest, "invalid value")
+		return
+	}
+
+	if path == "presence" {
+		var presence presenceData
+		if json.Unmarshal(req.Value, &presence) != nil || !validPresence(presence) {
+			writeError(w, http.StatusBadRequest, "invalid presence")
+			return
+		}
+		normalized, err := json.Marshal(presence)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		req.Value = normalized
+	}
+
+	if path == "public_key" {
+		var key string
+		if json.Unmarshal(req.Value, &key) != nil {
+			writeError(w, http.StatusBadRequest, "invalid public_key")
+			return
+		}
+	}
+
+	var used int
+	if err := s.db.QueryRow(r.Context(), `
+		SELECT COALESCE(SUM(octet_length(key_path) + octet_length(value::text)), 0)
+		FROM user_keys
+		WHERE user_id = $1 AND key_path <> $2
+	`, userID(r), path).Scan(&used); err != nil {
+		log.Printf("user space query error: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	if used+len(path)+len(req.Value) > maxUserObjectSize {
+		writeError(w, http.StatusRequestEntityTooLarge, "user data limit exceeded")
 		return
 	}
 
@@ -301,13 +457,13 @@ func (s *Server) putKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getKey(w http.ResponseWriter, r *http.Request) {
-	path := chi.URLParam(r, "key_path")
+	path := keyPathParam(r)
 	if !validKeyPath(path) {
 		writeError(w, http.StatusBadRequest, "invalid key path")
 		return
 	}
 
-	if !s.limits.Allow("get-key:"+userID(r).String(), 1000, time.Hour) {
+	if !s.limits.Allow("user:"+userID(r).String(), "get-key:"+userID(r).String(), 1000, time.Hour) {
 		writeError(w, http.StatusTooManyRequests, "rate limited")
 		return
 	}
@@ -332,14 +488,18 @@ func (s *Server) getKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteKey(w http.ResponseWriter, r *http.Request) {
-	if !s.limits.Allow("delete-key:"+userID(r).String(), 4, time.Hour) {
+	if !s.limits.Allow("user:"+userID(r).String(), "delete-key:"+userID(r).String(), 4, time.Hour) {
 		writeError(w, http.StatusTooManyRequests, "rate limited")
 		return
 	}
 
-	path := chi.URLParam(r, "key_path")
+	path := keyPathParam(r)
 	if !validKeyPath(path) {
 		writeError(w, http.StatusBadRequest, "invalid key path")
+		return
+	}
+	if readOnlyKey(path) {
+		writeError(w, http.StatusForbidden, "key is read-only")
 		return
 	}
 
@@ -361,22 +521,10 @@ func (s *Server) deleteKey(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func validKeyPath(path string) bool {
-	if path == "" || len(path) > 512 || strings.HasPrefix(path, "/") || strings.HasSuffix(path, "/") {
-		return false
-	}
-
-	for _, part := range strings.Split(path, "/") {
-		if part == "" || part == "." || part == ".." {
-			return false
-		}
-	}
-
-	return true
-}
-
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 	defer r.Body.Close()
+
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
 
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(target); err != nil {

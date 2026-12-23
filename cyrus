@@ -1,0 +1,506 @@
+#!/bin/sh
+# cyrus: set up, initialize, run and manage the Cyrus server from one command.
+set -eu
+
+REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+STATE_DIR=${CYRUS_STATE_DIR:-"$REPO_DIR/.cyrus"}
+BIN="$STATE_DIR/cyrus-server"
+PID_FILE="$STATE_DIR/server.pid"
+LOG_FILE="$STATE_DIR/server.log"
+TOKEN_FILE="$STATE_DIR/admin_token"
+INIT_MARKER="$STATE_DIR/initialized"
+PGDATA="$STATE_DIR/pgdata"
+PGLOG="$STATE_DIR/pg.log"
+PGINITLOG="$STATE_DIR/pg-init.log"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'cyrus: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+	cat <<EOF
+usage: ./cyrus <command>
+
+with no setup done yet, "run" or "start" will set everything up first,
+including a local PostgreSQL cluster if no database server is reachable.
+
+  init        check tools, create database, apply migrations, build,
+              generate an admin token
+  run         set up if needed, then run in the foreground (Ctrl-C to stop)
+  start       build and start in the background (logs in .cyrus/server.log)
+  stop [--all] stop the background server; --all also stops the local postgres
+  restart     stop, then start
+  status      show whether it is running and probe public/admin/db
+  logs [-f]   tail the server log
+  migrate     create the database if missing and apply migrations
+  build       rebuild the server binary into .cyrus/cyrus-server
+  admin       show the admin panel URL and where the admin token lives
+
+  db status   local postgres cluster state + whether the database is reachable
+  db start    start the local postgres cluster (auto-created on first use)
+  db stop     stop the local postgres cluster
+  db logs [-f] tail the postgres log
+  db psql     open a psql shell on DATABASE_URL
+EOF
+}
+
+load_env() {
+	if [ -f "$REPO_DIR/.env" ]; then
+		set -a
+		# shellcheck disable=SC1091
+		. "$REPO_DIR/.env"
+		set +a
+	fi
+	PORT=${PORT:-8080}
+	SESSION_TTL=${SESSION_TTL:-720h}
+	ADMIN_ADDR=${ADMIN_ADDR:-127.0.0.1:9090}
+	export PORT SESSION_TTL ADMIN_ADDR
+}
+
+ensure_state() {
+	mkdir -p "$STATE_DIR"
+	chmod 700 "$STATE_DIR" 2>/dev/null || true
+}
+
+ensure_env_file() {
+	if [ -f "$REPO_DIR/.env" ]; then
+		return 0
+	fi
+	cat >"$REPO_DIR/.env" <<'EOF'
+DATABASE_URL=postgres://user:password@localhost:5432/goapi
+PORT=8080
+SESSION_TTL=720h
+EOF
+	die "created $REPO_DIR/.env with a placeholder DATABASE_URL; edit it and run ./cyrus init again"
+}
+
+ensure_admin_token() {
+	if [ -n "${ADMIN_TOKEN:-}" ]; then
+		export ADMIN_TOKEN
+		return 0
+	fi
+	if [ ! -s "$TOKEN_FILE" ]; then
+		(umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$TOKEN_FILE")
+	fi
+	ADMIN_TOKEN=$(cat "$TOKEN_FILE")
+	export ADMIN_TOKEN
+}
+
+require_go() {
+	command -v go >/dev/null 2>&1 || die "go is required (https://go.dev/dl/)"
+}
+
+require_psql() {
+	command -v psql >/dev/null 2>&1 || die "psql (PostgreSQL client) is required"
+	[ -n "${DATABASE_URL:-}" ] || die "DATABASE_URL is not set (put it in $REPO_DIR/.env or export it)"
+}
+
+database_name() {
+	printf '%s\n' "$DATABASE_URL" | sed -E 's#^[^?]*/([^/?]+)(\?.*)?$#\1#'
+}
+
+maintenance_url() {
+	printf '%s\n' "$DATABASE_URL" | sed -E 's#/[^/?]+(\?.*)?$#/postgres\1#'
+}
+
+db_user() {
+	auth=$(printf '%s\n' "$DATABASE_URL" | sed -E 's#^[a-zA-Z0-9+.-]+://([^@]*)@.*#\1#')
+	printf '%s\n' "${auth%%:*}"
+}
+
+db_host() {
+	hostport=$(printf '%s\n' "$DATABASE_URL" | sed -E 's#^[a-zA-Z0-9+.-]+://([^@]*)@([^/?]+).*#\2#')
+	case "$hostport" in
+	\[*\]:*) printf '%s\n' "${hostport%%]:*}" | tr -d '[' ;;
+	*:*) printf '%s\n' "${hostport%:*}" ;;
+	*) printf '%s\n' "$hostport" ;;
+	esac
+}
+
+db_port() {
+	hostport=$(printf '%s\n' "$DATABASE_URL" | sed -E 's#^[a-zA-Z0-9+.-]+://([^@]*)@([^/?]+).*#\2#')
+	case "$hostport" in
+	*:*:*) printf '%s\n' "${hostport##*:}" ;;
+	*:*) printf '%s\n' "${hostport#*:}" ;;
+	*) printf '5432\n' ;;
+	esac
+}
+
+db_is_local() {
+	case "$(db_host)" in
+	localhost | 127.0.0.1 | ::1 | 0.0.0.0 | "") return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+db_server_up() {
+	psql "$(maintenance_url)" -w -X -tAc 'SELECT 1' >/dev/null 2>&1
+}
+
+pg_managed_running() {
+	[ -f "$PGDATA/PG_VERSION" ] || return 1
+	command -v pg_ctl >/dev/null 2>&1 || return 1
+	pg_ctl -D "$PGDATA" status >/dev/null 2>&1
+}
+
+db_ensure_cluster() {
+	if [ -f "$PGDATA/PG_VERSION" ]; then
+		return 0
+	fi
+	command -v initdb >/dev/null 2>&1 && command -v pg_ctl >/dev/null 2>&1 ||
+		die "PostgreSQL server tools (initdb, pg_ctl) not found; install the postgresql server package or point DATABASE_URL at your own postgres"
+	ensure_state
+	user=$(db_user)
+	[ -n "$user" ] || die "could not read the username from DATABASE_URL"
+	say "creating local PostgreSQL cluster in $PGDATA"
+	rm -rf "$PGDATA"
+	(umask 077; initdb -D "$PGDATA" -U "$user" --auth=trust --encoding=UTF8 >"$PGINITLOG" 2>&1) || {
+		tail -n 20 "$PGINITLOG" 2>/dev/null || true
+		die "initdb failed"
+	}
+}
+
+db_start_managed() {
+	if pg_managed_running; then
+		return 0
+	fi
+	db_ensure_cluster
+	port=$(db_port)
+	pg_ctl -D "$PGDATA" -l "$PGLOG" \
+		-o "-p $port -k /tmp -c listen_addresses=127.0.0.1 -c logging_collector=off" start >/dev/null 2>&1 || {
+		say "postgres failed to start; last log lines:"
+		tail -n 20 "$PGLOG" 2>/dev/null || true
+		return 1
+	}
+	i=0
+	while [ "$i" -lt 50 ]; do
+		if db_server_up; then
+			return 0
+		fi
+		sleep 0.2
+		i=$((i + 1))
+	done
+	say "postgres did not become reachable; last log lines:"
+	tail -n 20 "$PGLOG" 2>/dev/null || true
+	return 1
+}
+
+db_stop_managed() {
+	if pg_managed_running; then
+		pg_ctl -D "$PGDATA" stop -m fast >/dev/null 2>&1 || true
+		say "postgres stopped"
+	else
+		say "postgres not running"
+	fi
+}
+
+db_ensure_running() {
+	require_psql
+	if db_server_up; then
+		return 0
+	fi
+	if db_is_local && command -v pg_ctl >/dev/null 2>&1 && command -v initdb >/dev/null 2>&1; then
+		say "starting local PostgreSQL (data in $PGDATA)"
+		db_start_managed || die "could not start local PostgreSQL"
+		return 0
+	fi
+	die "cannot reach PostgreSQL at $(db_host):$(db_port); is the server running and DATABASE_URL correct?"
+}
+
+create_db() {
+	require_psql
+	db_ensure_running
+
+	base_url=$(maintenance_url)
+	db_name=$(database_name)
+	if [ "$(psql "$base_url" -w -X -tAc "SELECT 1 FROM pg_database WHERE datname = '$db_name'")" = "1" ]; then
+		return 0
+	fi
+
+	say "creating database $db_name"
+	psql "$base_url" -w -X -v ON_ERROR_STOP=1 -q -c "CREATE DATABASE \"$db_name\"" ||
+		die "could not create database $db_name"
+}
+
+migrate() {
+	require_psql
+	applied=0
+	for file in "$REPO_DIR"/internal/db/migrations/*.sql; do
+		[ -e "$file" ] || die "no migrations found"
+		say "applying $(basename "$file")"
+		psql "$DATABASE_URL" -w -X -q -v ON_ERROR_STOP=1 -f "$file" ||
+			die "migration failed: $file"
+		applied=$((applied + 1))
+	done
+	[ "$applied" -gt 0 ] || die "no migrations found"
+}
+
+build() {
+	require_go
+	ensure_state
+	(cd "$REPO_DIR" && go build -o "$BIN" ./cmd/server) || die "go build failed"
+}
+
+cmd_init() {
+	ensure_env_file
+	load_env
+	ensure_state
+	ensure_admin_token
+	require_go
+	require_psql
+	create_db
+	migrate
+	build
+	touch "$INIT_MARKER"
+	say "initialized"
+	say "  database: $(database_name)"
+	say "  binary:   $BIN"
+	say "  admin token: $TOKEN_FILE"
+}
+
+ensure_ready() {
+	ensure_env_file
+	load_env
+	ensure_state
+	ensure_admin_token
+	if [ ! -f "$INIT_MARKER" ] || [ ! -x "$BIN" ]; then
+		cmd_init
+		return 0
+	fi
+	db_ensure_running
+	build
+}
+
+is_running() {
+	[ -f "$PID_FILE" ] || return 1
+	pid=$(cat "$PID_FILE" 2>/dev/null || true)
+	[ -n "$pid" ] || return 1
+	kill -0 "$pid" 2>/dev/null
+}
+
+cmd_run() {
+	ensure_ready
+	cd "$REPO_DIR"
+	say "starting Cyrus in the foreground (Ctrl-C to stop)"
+	exec "$BIN"
+}
+
+cmd_start() {
+	ensure_ready
+	if is_running; then
+		say "already running (pid $(cat "$PID_FILE"))"
+		return 0
+	fi
+
+	if ! db_server_up; then
+		die "PostgreSQL is not reachable"
+	fi
+
+	cd "$REPO_DIR"
+	: >>"$LOG_FILE"
+	nohup "$BIN" >>"$LOG_FILE" 2>&1 </dev/null &
+	pid=$!
+	echo "$pid" >"$PID_FILE"
+
+	i=0
+	while [ "$i" -lt 25 ]; do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			rm -f "$PID_FILE"
+			say "server exited during startup; last log lines:"
+			tail -n 20 "$LOG_FILE" 2>/dev/null || true
+			exit 1
+		fi
+		sleep 0.2
+		i=$((i + 1))
+	done
+	kill -0 "$pid" 2>/dev/null || die "server did not stay up; check $LOG_FILE"
+
+	say "started (pid $pid)"
+	say "  public:  http://127.0.0.1:$PORT"
+	say "  admin:   http://$ADMIN_ADDR"
+	say "  log:     $LOG_FILE"
+}
+
+cmd_stop() {
+	if is_running; then
+		pid=$(cat "$PID_FILE")
+		kill "$pid" 2>/dev/null || true
+		i=0
+		while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do
+			sleep 0.2
+			i=$((i + 1))
+		done
+		if kill -0 "$pid" 2>/dev/null; then
+			kill -9 "$pid" 2>/dev/null || true
+		fi
+		rm -f "$PID_FILE"
+		say "server stopped"
+	else
+		rm -f "$PID_FILE"
+		say "server not running"
+	fi
+
+	if [ "${1:-}" = "--all" ]; then
+		db_stop_managed
+	elif pg_managed_running; then
+		say "local postgres is still running (./cyrus db stop to stop it)"
+	fi
+}
+
+probe() {
+	url=$1
+	if command -v curl >/dev/null 2>&1; then
+		code=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)
+		case "$code" in
+		000 | "") printf 'down' ;;
+		*) printf 'up (HTTP %s)' "$code" ;;
+		esac
+	else
+		printf 'unknown (curl not installed)'
+	fi
+}
+
+cmd_status() {
+	load_env
+	if is_running; then
+		say "running (pid $(cat "$PID_FILE"))"
+	else
+		say "stopped"
+	fi
+	say "  public: http://127.0.0.1:$PORT  $(probe "http://127.0.0.1:$PORT/me")"
+	say "  admin:  http://$ADMIN_ADDR  $(probe "http://$ADMIN_ADDR/")"
+	if db_server_up; then
+		state="reachable"
+		if pg_managed_running; then
+			state="reachable (managed cluster, data in $PGDATA)"
+		fi
+	elif pg_managed_running; then
+		state="managed cluster running but not reachable at $(db_host):$(db_port)"
+	else
+		state="down"
+	fi
+	say "  db:     $(db_host):$(db_port)  $state"
+}
+
+cmd_logs() {
+	[ -f "$LOG_FILE" ] || die "no log yet at $LOG_FILE"
+	if [ "${1:-}" = "-f" ]; then
+		tail -n 50 -f "$LOG_FILE"
+	else
+		tail -n "${1:-100}" "$LOG_FILE"
+	fi
+}
+
+cmd_admin() {
+	load_env
+	if ! is_running; then
+		say "server is not running (use ./cyrus start)"
+	fi
+	say "admin panel: http://$ADMIN_ADDR"
+	if [ -s "$TOKEN_FILE" ]; then
+		say "admin token is in $TOKEN_FILE (paste it into the panel)"
+	elif [ -n "${ADMIN_TOKEN:-}" ]; then
+		say "admin token comes from the ADMIN_TOKEN environment variable"
+	else
+		say "admin token: run ./cyrus init to generate one"
+	fi
+}
+
+cmd_db() {
+	sub=${1:-status}
+	load_env
+	require_psql
+	case "$sub" in
+	status)
+		say "data:    $PGDATA"
+		if pg_managed_running; then
+			say "managed: running"
+		else
+			say "managed: stopped"
+		fi
+		if db_server_up; then
+			say "reachable: yes ($(db_host):$(db_port))"
+		else
+			say "reachable: no ($(db_host):$(db_port))"
+		fi
+		;;
+	start)
+		if db_server_up; then
+			say "PostgreSQL already reachable at $(db_host):$(db_port)"
+			return 0
+		fi
+		db_is_local || die "DATABASE_URL points at a remote host ($(db_host)); can only manage a local cluster"
+		db_start_managed || die "could not start local PostgreSQL"
+		say "postgres started on $(db_host):$(db_port) (data in $PGDATA)"
+		;;
+	stop)
+		db_stop_managed
+		;;
+	logs)
+		[ -f "$PGLOG" ] || die "no postgres log yet at $PGLOG"
+		if [ "${2:-}" = "-f" ]; then
+			tail -n 50 -f "$PGLOG"
+		else
+			tail -n "${2:-100}" "$PGLOG"
+		fi
+		;;
+	psql)
+		exec psql "$DATABASE_URL"
+		;;
+	*)
+		die "unknown db command: $sub (try ./cyrus db status|start|stop|logs|psql)"
+		;;
+	esac
+}
+
+command=${1:-help}
+if [ "$#" -gt 0 ]; then
+	shift
+fi
+
+case "$command" in
+init | setup)
+	cmd_init "$@"
+	;;
+run)
+	cmd_run "$@"
+	;;
+start)
+	cmd_start "$@"
+	;;
+stop)
+	cmd_stop "$@"
+	;;
+restart)
+	cmd_stop
+	cmd_start "$@"
+	;;
+status | check)
+	cmd_status "$@"
+	;;
+logs)
+	cmd_logs "$@"
+	;;
+migrate)
+	ensure_env_file
+	load_env
+	create_db
+	migrate
+	;;
+build)
+	build
+	say "built $BIN"
+	;;
+admin)
+	cmd_admin "$@"
+	;;
+db)
+	cmd_db "$@"
+	;;
+help | -h | --help)
+	usage
+	;;
+*)
+	usage >&2
+	die "unknown command: $command"
+	;;
+esac

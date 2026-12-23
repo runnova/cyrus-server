@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cyrus admin</title>
+<style>
+:root {
+  color-scheme: dark light;
+  --bg: #14161a;
+  --panel: #1c1f25;
+  --line: #2c313a;
+  --text: #e4e6ea;
+  --mute: #8c93a0;
+  --accent: #7aa8ff;
+  --bad: #ff7b7b;
+  --ok: #6fd39a;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f5f6f8;
+    --panel: #ffffff;
+    --line: #dcdfe5;
+    --text: #1c1f25;
+    --mute: #656c78;
+    --accent: #2457c5;
+    --bad: #c42b2b;
+    --ok: #17793f;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+header > strong { font-size: 16px; margin-right: 8px; }
+.stat { display: flex; flex-direction: column; min-width: 72px; }
+.stat span { color: var(--mute); font-size: 12px; }
+.stat b { font-size: 18px; font-weight: 600; }
+.spacer { flex: 1; }
+nav { display: flex; gap: 4px; padding: 12px 20px 0; border-bottom: 1px solid var(--line); }
+nav button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 8px 14px; color: var(--mute); }
+nav button.on { color: var(--text); border-bottom-color: var(--accent); }
+.tools { display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 20px 0; }
+.tools:empty { display: none; }
+#view { padding: 14px 20px 40px; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); }
+th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; white-space: nowrap; }
+th { color: var(--mute); font-weight: 500; font-size: 12px; }
+tr:last-child td { border-bottom: 0; }
+td .ips { display: flex; flex-direction: column; }
+.empty { padding: 28px; text-align: center; color: var(--mute); background: var(--panel); border: 1px solid var(--line); }
+.tag { color: var(--bad); font-weight: 600; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--mute); }
+button.bad { color: var(--bad); }
+button.ok { color: var(--ok); }
+button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.login { max-width: 320px; margin: 18vh auto 0; display: flex; flex-direction: column; gap: 10px; padding: 0 20px; }
+.login h1 { font-size: 20px; margin: 0 0 6px; }
+.login p { margin: 0; color: var(--bad); min-height: 1.4em; }
+</style>
+</head>
+<body>
+<script>
+let token = sessionStorage.getItem('t') || '';
+let authed = false;
+const state = { tab: 'sessions', q: '' };
+const $ = (s) => document.querySelector(s);
+
+function h(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'class') e.className = v;
+    else e.setAttribute(k, v);
+  }
+  e.append(...kids.flat().filter((x) => x != null && x !== false));
+  return e;
+}
+
+async function api(path, body) {
+  const res = await fetch('/api' + path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 401) {
+    sessionStorage.removeItem('t');
+    if (authed) showLogin();
+    throw new Error('Unauthorized');
+  }
+  if (!res.ok) {
+    const j = await res.json().catch(() => ({}));
+    throw new Error(j.error || 'Request failed (' + res.status + ')');
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+const act = (fn) => async () => {
+  try {
+    await fn();
+    await refresh();
+  } catch (e) {
+    alert(e.message);
+  }
+};
+
+const fmt = (s) => new Date(s).toLocaleString();
+
+function link(text, fn) {
+  return h('a', { href: '#', onclick: (e) => { e.preventDefault(); fn(); } }, text);
+}
+
+function table(head, rows, emptyText) {
+  if (!rows.length) return h('div', { class: 'empty' }, emptyText);
+  return h('table', {},
+    h('thead', {}, h('tr', {}, head.map((x) => h('th', {}, x)))),
+    h('tbody', {}, rows.map((r) => h('tr', {}, r.map((c) => h('td', {}, c))))));
+}
+
+function showLogin() {
+  const msg = h('p');
+  const input = h('input', { type: 'password', placeholder: 'Admin token', autocomplete: 'current-password' });
+  const form = h('form', {
+    class: 'login',
+    onsubmit: async (e) => {
+      e.preventDefault();
+      token = input.value.trim();
+      try {
+        await api('/stats');
+        sessionStorage.setItem('t', token);
+        start();
+      } catch (err) {
+        msg.textContent = err.message === 'Unauthorized' ? 'Token rejected' : err.message;
+      }
+    },
+  }, h('h1', {}, 'Cyrus admin'), input, h('button', {}, 'Sign in'), msg);
+  document.body.replaceChildren(form);
+  input.focus();
+}
+
+async function loadStats() {
+  const s = await api('/stats');
+  const items = [
+    ['Sessions', s.sessions],
+    ['Users online', s.users_online],
+    ['Users', s.users],
+    ['Banned users', s.banned_users],
+    ['Banned IPs', s.banned_ips],
+  ];
+  $('#stats').replaceChildren(
+    ...items.map(([k, v]) => h('div', { class: 'stat' }, h('span', {}, k), h('b', {}, String(v)))),
+    h('div', { class: 'spacer' }),
+    h('button', {
+      class: s.paused ? 'ok' : 'bad',
+      onclick: act(async () => {
+        if (!confirm(s.paused ? 'Resume the server?' : 'Pause the server? All public requests will return 503.')) return;
+        await api(s.paused ? '/resume' : '/pause', {});
+      }),
+    }, s.paused ? 'Resume server' : 'Pause server'),
+    h('button', {
+      class: 'bad',
+      onclick: act(async () => {
+        if (!confirm('End every session?')) return;
+        await api('/sessions/purge', {});
+      }),
+    }, 'End all sessions'),
+  );
+}
+
+const banIP = (ip) => act(async () => {
+  if (!ip) return;
+  const reason = prompt('Reason for banning ' + ip + ' (optional)');
+  if (reason === null) return;
+  await api('/ips/ban', { ip, reason });
+});
+
+const resetLimit = (username) => act(async () => {
+  await api('/ratelimits/reset', { username });
+});
+
+const resetLimitButton = (username) => h('span', {},
+  h('button', { class: 'ok', onclick: resetLimit(username) }, 'Reset rate limit'), ' ');
+
+const views = {
+  async sessions() {
+    const rows = await api('/sessions');
+    return table(['User', 'IP', 'Started', 'Expires', ''], rows.map((s) => [
+      link(s.username, () => searchFor(s.username)),
+      s.ip ? link(s.ip, () => searchFor(s.ip)) : '-',
+      fmt(s.created_at),
+      fmt(s.expires_at),
+      h('span', {},
+        resetLimitButton(s.username),
+        h('button', { onclick: act(() => api('/sessions/end', { id: s.id })) }, 'End'), ' ',
+        s.ip && h('button', { class: 'bad', onclick: banIP(s.ip) }, 'Ban IP')),
+    ]), 'No active sessions.');
+  },
+
+  async users() {
+    const rows = await api('/users?q=' + encodeURIComponent(state.q));
+    return table(['User', 'Email', 'Registered from', 'Session IPs', 'Sessions', 'Created', 'Status', ''], rows.map((u) => [
+      u.username,
+      u.email,
+      u.register_ip ? link(u.register_ip, () => searchFor(u.register_ip)) : '-',
+      h('div', { class: 'ips' }, u.ips.length ? u.ips.map((ip) => link(ip, () => searchFor(ip))) : '-'),
+      String(u.sessions),
+      fmt(u.created_at),
+      u.banned_at ? h('span', { class: 'tag' }, 'Banned') : u.rate_limited ? h('span', { class: 'tag' }, 'Rate limited') : 'Active',
+      h('span', {},
+        resetLimitButton(u.username),
+        h('button', { onclick: act(() => api('/users/kick', { username: u.username })) }, 'End sessions'), ' ',
+        u.banned_at
+          ? h('button', { class: 'ok', onclick: act(() => api('/users/unban', { username: u.username })) }, 'Unban')
+          : h('button', {
+              class: 'bad',
+              onclick: act(async () => {
+                if (!confirm('Ban ' + u.username + ' and end their sessions?')) return;
+                await api('/users/ban', { username: u.username });
+              }),
+            }, 'Ban')),
+    ]), 'No users match.');
+  },
+
+  async ips() {
+    const rows = await api('/ips');
+    return table(['IP', 'Reason', 'Banned', ''], rows.map((b) => [
+      link(b.ip, () => searchFor(b.ip)),
+      b.reason || '-',
+      fmt(b.created_at),
+      h('button', { class: 'ok', onclick: act(() => api('/ips/unban', { ip: b.ip })) }, 'Unban'),
+    ]), 'No banned IPs.');
+  },
+};
+
+const toolbars = {
+  sessions: () => [],
+  users: () => {
+    let timer;
+    return [h('input', {
+      type: 'search',
+      id: 'q',
+      value: state.q,
+      placeholder: 'Username, email, or IP',
+      size: '32',
+      oninput: (e) => {
+        clearTimeout(timer);
+        timer = setTimeout(() => { state.q = e.target.value.trim(); loadView(); }, 250);
+      },
+    })];
+  },
+  ips: () => {
+    const ip = h('input', { placeholder: 'IP address', size: '20' });
+    const reason = h('input', { placeholder: 'Reason (optional)', size: '28' });
+    return [ip, reason, h('button', {
+      class: 'bad',
+      onclick: act(async () => {
+        await api('/ips/ban', { ip: ip.value, reason: reason.value });
+        ip.value = '';
+        reason.value = '';
+      }),
+    }, 'Ban IP')];
+  },
+};
+
+const labels = { sessions: 'Sessions', users: 'Users', ips: 'Banned IPs' };
+
+function setTab(name) {
+  state.tab = name;
+  $('#tabs').replaceChildren(...Object.keys(labels).map((k) =>
+    h('button', { class: k === name ? 'on' : '', onclick: () => setTab(k) }, labels[k])));
+  $('#tools').replaceChildren(...toolbars[name]());
+  loadView();
+}
+
+function searchFor(q) {
+  state.q = q;
+  setTab('users');
+}
+
+async function loadView() {
+  try {
+    $('#view').replaceChildren(await views[state.tab]());
+  } catch (e) {
+    $('#view').replaceChildren(h('div', { class: 'empty' }, e.message));
+  }
+}
+
+async function refresh() {
+  try {
+    await Promise.all([loadStats(), loadView()]);
+  } catch (e) {
+    return;
+  }
+}
+
+function start() {
+  authed = true;
+  document.body.replaceChildren(
+    h('header', {}, h('strong', {}, 'Cyrus admin'), h('div', { id: 'stats', style: 'display:contents' })),
+    h('nav', { id: 'tabs' }),
+    h('div', { id: 'tools', class: 'tools' }),
+    h('div', { id: 'view' }),
+  );
+  setTab(state.tab);
+  loadStats().catch(() => {});
+  setInterval(refresh, 10000);
+}
+
+if (token) {
+  api('/stats').then(start).catch(showLogin);
+} else {
+  showLogin();
+}
+</script>
+</body>
+</html>

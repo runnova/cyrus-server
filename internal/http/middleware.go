@@ -27,12 +27,14 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		hash := auth.HashToken(parts[1])
 		var sessionID, userID uuid.UUID
 		var expiresAt time.Time
+		var banned bool
 
 		err := s.db.QueryRow(r.Context(), `
-			SELECT id, user_id, expires_at
-			FROM sessions
-			WHERE token_hash = $1 AND expires_at > now()
-		`, hash).Scan(&sessionID, &userID, &expiresAt)
+			SELECT s.id, s.user_id, s.expires_at, u.banned_at IS NOT NULL
+			FROM sessions s
+			JOIN users u ON u.id = s.user_id
+			WHERE s.token_hash = $1 AND s.expires_at > now()
+		`, hash).Scan(&sessionID, &userID, &expiresAt, &banned)
 
 		if err != nil {
 			if err == pgx.ErrNoRows {
@@ -40,6 +42,11 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+
+		if banned {
+			writeError(w, http.StatusForbidden, "account banned")
 			return
 		}
 
