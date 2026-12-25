@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"time"
 
@@ -303,4 +304,56 @@ func (s *Server) signal(w http.ResponseWriter, r *http.Request) {
 	})
 
 	writeJSON(w, http.StatusOK, map[string]any{"connection_id": c.ID})
+}
+
+const idleConnectionGrace = 15 * time.Second
+
+func (s *Server) dropIdleConnections(uid uuid.UUID) {
+	time.Sleep(idleConnectionGrace)
+	if s.hub.hasClients(uid) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.dropConnections(ctx, uid)
+}
+
+func (s *Server) dropConnections(ctx context.Context, uid uuid.UUID) {
+	rows, err := s.db.Query(ctx, `
+		SELECT id, requester_id, target_id FROM connections
+		WHERE status IN ('pending', 'accepted') AND (requester_id = $1 OR target_id = $1)
+	`, uid)
+	if err != nil {
+		return
+	}
+	type dropped struct{ id, peer uuid.UUID }
+	var list []dropped
+	for rows.Next() {
+		var id, requester, target uuid.UUID
+		if err := rows.Scan(&id, &requester, &target); err != nil {
+			rows.Close()
+			return
+		}
+		peer := target
+		if target == uid {
+			peer = requester
+		}
+		list = append(list, dropped{id, peer})
+	}
+	rows.Close()
+	if len(list) == 0 {
+		return
+	}
+
+	if _, err := s.db.Exec(ctx, `
+		DELETE FROM connections
+		WHERE status IN ('pending', 'accepted') AND (requester_id = $1 OR target_id = $1)
+	`, uid); err != nil {
+		log.Printf("drop connections error: %v", err)
+		return
+	}
+
+	for _, d := range list {
+		s.hub.publish(d.peer, "disconnected", map[string]any{"connection_id": d.id})
+	}
 }

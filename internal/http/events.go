@@ -90,6 +90,13 @@ func (h *hub) publish(userID uuid.UUID, eventType string, data any) {
 	}
 }
 
+func (h *hub) hasClients(userID uuid.UUID) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return len(h.clients[userID]) > 0
+}
+
 func (h *hub) closeUser(userID uuid.UUID) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -152,6 +159,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			s.setPresenceStatus(ctx, uid, "OFFLINE")
+			go s.dropIdleConnections(uid)
 		}
 	}()
 
